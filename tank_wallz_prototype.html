@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slope - tank multiplayer</title>
+<style>
+  :root{
+    --bg:#0b0d10; --grid:#161b1f; --wall:#3a3f47;
+    --player:#4fd1c5; --player-dim:#1e3a38;
+    --enemy:#e2543d; --enemy-dim:#3a1f1a;
+    --shield:#5ec9ff; --hpgood:#4fd17a; --text:#cfd6da;
+  }
+  *{box-sizing:border-box;}
+  html,body{
+    margin:0; height:100%; overflow:hidden;
+    background:var(--bg); color:var(--text);
+    font-family:"Courier New", monospace;
+  }
+  #game{
+    position:fixed; inset:0;
+    width:100vw; height:100vh;
+    display:block; cursor:crosshair; outline:none;
+    touch-action:none;
+  }
+  .hud{
+    position:fixed; top:0; left:0; right:0;
+    display:flex; justify-content:space-between; gap:18px;
+    padding:14px 26px;
+    pointer-events:none; z-index:2;
+    font-size:12px; letter-spacing:1px;
+    background:linear-gradient(to bottom, rgba(11,13,16,0.85), rgba(11,13,16,0));
+  }
+  .hud .panel{width:min(300px, 44vw);}
+  .label{display:flex;justify-content:space-between;margin-bottom:3px;color:#8a9499;}
+  .bar{height:8px;background:#1a1f23;border:1px solid #2a3136;border-radius:2px;overflow:hidden;margin-bottom:4px;}
+  .bar > div{height:100%;transition:width .08s linear;}
+  .hpbar > div{background:var(--hpgood);}
+  .shbar.p > div{background:var(--player);}
+  .shbar.e > div{background:var(--enemy);}
+  .panel.e .label, .panel.e{text-align:right;}
+  .panel.e .label{flex-direction:row-reverse;}
+  .buffs{font-size:10px;color:#7d8a90;min-height:13px;letter-spacing:0.5px;margin-top:2px;}
+  .legend{
+    position:fixed; bottom:12px; left:14px; max-width:min(680px, calc(100vw - 28px));
+    font-size:10.5px; color:#9aa3a8; line-height:1.6;
+    z-index:2; pointer-events:none;
+    background:rgba(11,13,16,0.65); padding:9px 13px; border-radius:5px;
+    border:1px solid #20262b;
+  }
+  .legend b{color:#cfd6da;}
+  #status{
+    position:fixed; top:16px; left:50%; transform:translateX(-50%);
+    background:#0b0d10cc; border:1px solid #2a3136; padding:7px 14px;
+    font-size:11px; color:#8a9499; letter-spacing:0.5px; border-radius:4px;
+    pointer-events:none; z-index:4; white-space:nowrap;
+  }
+  .banner{
+    position:fixed; top:50%;left:50%;
+    transform:translate(-50%,-50%);
+    background:#0b0d10ee; border:1px solid #333;
+    padding:26px 44px; text-align:center;
+    display:none; border-radius:5px; z-index:5; min-width:280px;
+  }
+  .banner h2{margin:0 0 8px;letter-spacing:3px;font-size:22px;}
+  .banner p{margin:0;color:#8a9499;font-size:12px;}
+  @media (max-width:700px){
+    .hud{padding:10px 12px;font-size:10px;}
+    .legend{font-size:9.5px;bottom:8px;left:8px;}
+    #status{top:54px;}
+  }
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+
+<div class="hud">
+  <div class="panel p">
+    <div class="label"><span id="leftLabel">CYAN - HULL</span></div>
+    <div class="bar hpbar"><div id="pHp" style="width:100%"></div></div>
+    <div class="label"><span>SHIELD</span></div>
+    <div class="bar shbar p"><div id="pSh" style="width:100%"></div></div>
+    <div class="buffs" id="pBuffs"></div>
+  </div>
+  <div class="panel e">
+    <div class="label"><span id="rightLabel">RED - HULL</span></div>
+    <div class="bar hpbar"><div id="eHp" style="width:100%"></div></div>
+    <div class="label"><span>SHIELD</span></div>
+    <div class="bar shbar e"><div id="eSh" style="width:100%"></div></div>
+    <div class="buffs" id="eBuffs"></div>
+  </div>
+</div>
+
+<div id="status">connecting...</div>
+
+<div class="banner" id="banner">
+  <h2 id="bannerText">WAITING</h2>
+  <p id="bannerHint">share your ngrok URL with a second player</p>
+</div>
+
+<div class="legend">
+  <b>Z/S</b> drive - <b>Q/D</b> rotate hull - mouse aims turret - <b>click/space</b> fires<br>
+  AZERTY controls are active. Extra fallback: arrow keys also drive/turn.<br>
+  Powerups: <b style="color:#ffae42">B</b>ig Shot · <b style="color:#b46bff">R</b>ailgun ·
+  <b style="color:#fff066">M</b>ultishot · <b style="color:#52e07a">J</b>uggernaut ·
+  <b style="color:#5ec9ff">N</b>itro · <b style="color:#6fa8ff">O</b>vercharge.
+</div>
+
+<script>
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const BASE_R = 20;
+const FRONT_ARC = 95 * Math.PI / 180;
+const colors = [
+  { main: getCss("--player"), dim: getCss("--player-dim") },
+  { main: getCss("--enemy"), dim: getCss("--enemy-dim") }
+];
+
+let arena = { w: 1600, h: 900, scale: 1, tankR: 20 };
+let view = { scale: 1, ox: 0, oy: 0 };
+let walls = [];
+let state = null;
+let renderState = null;
+let players = 0;
+let mySlot = null;
+let connected = false;
+let ws = null;
+let inputSeq = 0;
+let lastFrame = performance.now();
+let lastSnapshotAt = performance.now();
+let shake = 0;
+let flash = { alpha: 0, color: "blue" };
+
+const keys = {};
+const input = { up:false, down:false, left:false, right:false, fire:false, mx:800, my:450, restart:false, inputSeq:0 };
+
+resize();
+connect();
+requestAnimationFrame(loop);
+setInterval(sendInput, 1000 / 60);
+
+window.addEventListener("resize", resize);
+window.addEventListener("keydown", e => {
+  keys[e.code] = true;
+  keys[e.key.toLowerCase()] = true;
+  if (e.code === "Space") {
+    input.fire = true;
+    e.preventDefault();
+  }
+  if (e.key.toLowerCase() === "r") input.restart = true;
+});
+window.addEventListener("keyup", e => {
+  keys[e.code] = false;
+  keys[e.key.toLowerCase()] = false;
+  if (e.code === "Space") input.fire = false;
+});
+cv.addEventListener("mousemove", setMouse);
+cv.addEventListener("pointerdown", e => {
+  cv.focus();
+  setMouse(e);
+  input.fire = true;
+});
+window.addEventListener("pointerup", () => input.fire = false);
+window.addEventListener("load", () => cv.focus());
+
+function connect(){
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${protocol}//${location.host}`);
+  ws.addEventListener("open", () => {
+    connected = true;
+    updateStatus();
+  });
+  ws.addEventListener("message", e => {
+    const msg = JSON.parse(e.data);
+    if (msg.type === "hello") {
+      mySlot = msg.slot;
+      arena = msg.arena;
+      walls = msg.walls;
+      resize();
+      updateStatus();
+    } else if (msg.type === "roster") {
+      players = msg.players;
+      updateStatus();
+    } else if (msg.type === "state") {
+      const prev = state;
+      state = msg;
+      renderState = cloneState(msg);
+      players = msg.players;
+      lastSnapshotAt = performance.now();
+      if (prev && mySlot !== null) triggerFeedback(prev, msg);
+      updateStatus();
+    }
+  });
+  ws.addEventListener("close", () => {
+    connected = false;
+    updateStatus("disconnected - refresh if it does not reconnect");
+    setTimeout(connect, 1200);
+  });
+}
+
+function sendInput(){
+  input.up = !!(keys.KeyZ || keys.z || keys.ArrowUp);
+  input.down = !!(keys.KeyS || keys.s || keys.ArrowDown);
+  input.left = !!(keys.KeyQ || keys.q || keys.ArrowLeft);
+  input.right = !!(keys.KeyD || keys.d || keys.ArrowRight);
+  input.inputSeq = ++inputSeq;
+  predictLocal(1 / 60);
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:"input", ...input }));
+  input.restart = false;
+}
+
+function predictLocal(dt){
+  if (!renderState || mySlot !== 0 && mySlot !== 1 || !renderState.running) return;
+  const tank = renderState.tanks[mySlot];
+  if (!tank || !tank.alive) return;
+  tank.turret = Math.atan2(input.my - tank.y, input.mx - tank.x);
+  let rot = 0;
+  if (input.left) rot -= 1;
+  if (input.right) rot += 1;
+  tank.angle += rot * 2.6 * (tank.nitroTimer > 0 ? 1.4 : 1) * dt;
+  let throttle = 0;
+  if (input.up) throttle += 1;
+  if (input.down) throttle -= 1;
+  moveTankLocal(tank, throttle, dt);
+}
+
+function moveTankLocal(tank, throttle, dt){
+  if (!throttle) return;
+  const speed = 140 * arena.scale * (tank.nitroTimer > 0 ? 1.6 : 1);
+  const nx = tank.x + Math.cos(tank.angle) * speed * throttle * dt;
+  const ny = tank.y + Math.sin(tank.angle) * speed * throttle * dt;
+  let blocked = false;
+  for (const w of walls) {
+    if (rectsOverlapCircle(w, nx, ny, arena.tankR)) {
+      blocked = true;
+      break;
+    }
+  }
+  const other = renderState.tanks[tank.slot === 0 ? 1 : 0];
+  if (other && Math.hypot(nx - other.x, ny - other.y) < arena.tankR * 2) blocked = true;
+  if (!blocked && nx > arena.tankR && nx < arena.w - arena.tankR && ny > arena.tankR && ny < arena.h - arena.tankR) {
+    tank.x = nx;
+    tank.y = ny;
+  }
+}
+
+function setMouse(e){
+  const x = (e.clientX - view.ox) / view.scale;
+  const y = (e.clientY - view.oy) / view.scale;
+  input.mx = clamp(x, 0, arena.w);
+  input.my = clamp(y, 0, arena.h);
+}
+
+function resize(){
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  cv.width = Math.floor(innerWidth * dpr);
+  cv.height = Math.floor(innerHeight * dpr);
+  cv.style.width = `${innerWidth}px`;
+  cv.style.height = `${innerHeight}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  view.scale = Math.min(innerWidth / arena.w, innerHeight / arena.h);
+  view.ox = (innerWidth - arena.w * view.scale) / 2;
+  view.oy = (innerHeight - arena.h * view.scale) / 2;
+}
+
+function loop(now){
+  const dt = Math.min((now - lastFrame) / 1000, 0.033);
+  lastFrame = now;
+  shake *= 0.85;
+  if (shake < 0.05) shake = 0;
+  flash.alpha = Math.max(0, flash.alpha - dt * 2.4);
+  extrapolateEffects(dt);
+  draw(now / 1000);
+  updateHud();
+  requestAnimationFrame(loop);
+}
+
+function extrapolateEffects(dt){
+  if (!renderState) return;
+  const age = performance.now() - lastSnapshotAt;
+  if (age > 180) return;
+  for (const b of renderState.bullets) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+  for (const p of renderState.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  for (const r of renderState.ricochets) {
+    r.life -= dt;
+    r.x += r.vx * dt;
+    r.y += r.vy * dt;
+  }
+}
+
+function draw(time){
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(window.devicePixelRatio || 1, 0, 0, window.devicePixelRatio || 1, 0, 0);
+  ctx.fillStyle = getCss("--bg");
+  ctx.fillRect(0, 0, innerWidth, innerHeight);
+
+  ctx.save();
+  ctx.translate(view.ox + (Math.random() - 0.5) * shake, view.oy + (Math.random() - 0.5) * shake);
+  ctx.scale(view.scale, view.scale);
+
+  const gridSize = 70 * arena.scale;
+  ctx.strokeStyle = getCss("--grid");
+  ctx.lineWidth = 1 / view.scale;
+  for (let x = 0; x <= arena.w; x += gridSize) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, arena.h); ctx.stroke(); }
+  for (let y = 0; y <= arena.h; y += gridSize) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(arena.w, y); ctx.stroke(); }
+
+  ctx.fillStyle = getCss("--wall");
+  for (const w of walls) ctx.fillRect(w.x, w.y, w.w, w.h);
+
+  if (!renderState) {
+    ctx.restore();
+    showBanner("CONNECTING", "waiting for the first server snapshot");
+    return;
+  }
+
+  drawPowerups(time);
+  for (const tank of renderState.tanks) drawTank(tank);
+  drawBullets();
+  drawRicochets();
+  drawParticles();
+  ctx.restore();
+
+  if (flash.alpha > 0) {
+    ctx.fillStyle = flash.color === "red" ? `rgba(220,40,30,${flash.alpha})` : `rgba(60,150,255,${flash.alpha})`;
+    ctx.fillRect(0, 0, innerWidth, innerHeight);
+  }
+
+  if (players < 2) showBanner("WAITING", "share this page with a second player");
+  else if (!renderState.running) showBanner(renderState.winner, "press R to restart");
+  else hideBanner();
+}
+
+function drawPowerups(time){
+  for (const p of renderState.powerups) {
+    const bob = Math.sin(time * 3 + p.bob) * 4 * arena.scale;
+    ctx.save();
+    ctx.translate(p.x, p.y + bob);
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = (16 + Math.sin(time * 5 + p.bob) * 5) * arena.scale;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(0, 0, 14 * arena.scale, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#0b0d10";
+    ctx.font = `bold ${Math.round(14 * arena.scale)}px Courier New`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(p.letter, 0, 1);
+    ctx.restore();
+  }
+}
+
+function drawBullets(){
+  for (const b of renderState.bullets) {
+    const color = colors[b.owner].main;
+    const speed = Math.hypot(b.vx, b.vy) || 1;
+    const dirx = b.vx / speed, diry = b.vy / speed;
+    const sizeMult = b.sizeMult || 1;
+    const trailLen = (b.railgun ? 70 : 30) * sizeMult * arena.scale;
+    const tx = b.x - dirx * trailLen, ty = b.y - diry * trailLen;
+    ctx.save();
+    ctx.shadowColor = color;
+    ctx.shadowBlur = (b.railgun ? 26 : 16) * arena.scale;
+    const grad = ctx.createLinearGradient(tx, ty, b.x, b.y);
+    grad.addColorStop(0, "rgba(255,255,255,0)");
+    grad.addColorStop(0.5, color);
+    grad.addColorStop(1, "#ffffff");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = (b.railgun ? 5 : 3) * sizeMult * arena.scale;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.shadowBlur = (b.railgun ? 16 : 8) * arena.scale;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(b.x, b.y, (b.railgun ? 4.2 : 2.4) * sizeMult * arena.scale, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawRicochets(){
+  for (const r of renderState.ricochets) {
+    const speed = Math.hypot(r.vx, r.vy) || 1;
+    const dirx = r.vx / speed, diry = r.vy / speed;
+    const tx = r.x - dirx * 18 * arena.scale, ty = r.y - diry * 18 * arena.scale;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, r.life / 0.35);
+    ctx.shadowColor = r.color;
+    ctx.shadowBlur = 10 * arena.scale;
+    const grad = ctx.createLinearGradient(tx, ty, r.x, r.y);
+    grad.addColorStop(0, "rgba(255,255,255,0)");
+    grad.addColorStop(1, "#ffffff");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 2 * arena.scale;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(r.x, r.y); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawParticles(){
+  for (const p of renderState.particles) {
+    if (p.life <= 0) continue;
+    ctx.globalAlpha = Math.max(0, p.life / 0.35);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 2 * arena.scale, p.y - 2 * arena.scale, 4 * arena.scale, 4 * arena.scale);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTank(tk){
+  if (!tk.alive) {
+    ctx.save();
+    ctx.translate(tk.x, tk.y);
+    ctx.globalAlpha = 0.3;
+    ctx.fillStyle = "#444";
+    ctx.beginPath(); ctx.arc(0, 0, arena.tankR, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  const palette = colors[tk.slot];
+  ctx.save();
+  ctx.translate(tk.x, tk.y);
+  ctx.scale(arena.scale, arena.scale);
+
+  const shieldPct = tk.shieldHp / tk.shieldMax;
+  if (shieldPct > 0) {
+    ctx.save();
+    ctx.rotate(tk.angle);
+    ctx.shadowColor = getCss("--shield");
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(0, 0, BASE_R + 9, -FRONT_ARC, FRONT_ARC);
+    ctx.strokeStyle = getCss("--shield");
+    ctx.globalAlpha = 0.25 + shieldPct * 0.5;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.rotate(tk.angle);
+  ctx.fillStyle = "#15181b";
+  ctx.fillRect(-19, -17, 38, 7);
+  ctx.fillRect(-19, 10, 38, 7);
+  ctx.fillStyle = "#090a0c";
+  for (let i = -17; i <= 15; i += 6) {
+    ctx.fillRect(i, -17, 2, 7);
+    ctx.fillRect(i, 10, 2, 7);
+  }
+  const grad = ctx.createLinearGradient(-16, 0, 18, 0);
+  grad.addColorStop(0, palette.dim);
+  grad.addColorStop(1, tk.flash > 0 ? "#ffffff" : palette.main);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(-16, -10); ctx.lineTo(9, -10); ctx.lineTo(18, 0); ctx.lineTo(9, 10); ctx.lineTo(-16, 10);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = tk.flash > 0 ? "#ffffff" : "rgba(255,255,255,0.45)";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(9, -10); ctx.lineTo(18, 0); ctx.lineTo(9, 10); ctx.stroke();
+  ctx.fillStyle = "#0c0e10";
+  ctx.beginPath(); ctx.arc(-5, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.rotate(tk.turret);
+  ctx.fillStyle = "#0c0e10";
+  ctx.fillRect(6, -2.4, 28, 4.8);
+  ctx.fillStyle = palette.main;
+  ctx.fillRect(31, -3, 3, 6);
+  if (tk.charging) {
+    const prog = 1 - (tk.chargeTimer / 0.5);
+    ctx.save();
+    ctx.shadowColor = "#d9a8ff"; ctx.shadowBlur = 20;
+    ctx.fillStyle = "#e8caff";
+    ctx.globalAlpha = 0.5 + prog * 0.5;
+    ctx.beginPath(); ctx.arc(30, 0, 3 + prog * 9, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = palette.dim;
+  ctx.fillRect(-15, -4.5, 9, 9);
+  const tgrad = ctx.createRadialGradient(-2, -2, 1, 0, 0, 11);
+  tgrad.addColorStop(0, "#ffffff");
+  tgrad.addColorStop(0.18, palette.main);
+  tgrad.addColorStop(1, palette.dim);
+  ctx.fillStyle = tgrad;
+  ctx.beginPath(); ctx.arc(0, 0, 9.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
+function updateHud(){
+  if (!renderState) return;
+  const a = renderState.tanks[0], b = renderState.tanks[1];
+  document.getElementById("pHp").style.width = `${a.hullHp / a.hullMax * 100}%`;
+  document.getElementById("pSh").style.width = `${a.shieldHp / a.shieldMax * 100}%`;
+  document.getElementById("eHp").style.width = `${b.hullHp / b.hullMax * 100}%`;
+  document.getElementById("eSh").style.width = `${b.shieldHp / b.shieldMax * 100}%`;
+  document.getElementById("pBuffs").textContent = buffText(a);
+  document.getElementById("eBuffs").textContent = buffText(b);
+}
+
+function buffText(tank){
+  const parts = [];
+  if (tank.bigShotTimer > 0) parts.push(`BIG ${tank.bigShotTimer.toFixed(1)}s`);
+  if (tank.multishotTimer > 0) parts.push(`MULTI ${tank.multishotTimer.toFixed(1)}s`);
+  if (tank.nitroTimer > 0) parts.push(`NITRO ${tank.nitroTimer.toFixed(1)}s`);
+  if (tank.railgunReady) parts.push("RAILGUN READY");
+  if (tank.charging) parts.push("CHARGING");
+  return parts.join(" · ");
+}
+
+function triggerFeedback(prev, next){
+  const oldMe = prev.tanks[mySlot];
+  const newMe = next.tanks[mySlot];
+  if (!oldMe || !newMe) return;
+  if (newMe.hullHp < oldMe.hullHp) {
+    shake = Math.max(shake, 16);
+    flash = { alpha: 0.55, color: "red" };
+  } else if (newMe.shieldHp < oldMe.shieldHp) {
+    shake = Math.max(shake, 8);
+    flash = { alpha: 0.25, color: "blue" };
+  }
+}
+
+function updateStatus(forced){
+  const el = document.getElementById("status");
+  if (forced) { el.textContent = forced; return; }
+  if (!connected) el.textContent = "connecting...";
+  else if (mySlot === 0) el.textContent = "you are cyan - AZERTY Z/S/Q/D";
+  else if (mySlot === 1) el.textContent = "you are red - AZERTY Z/S/Q/D";
+  else el.textContent = "spectating - two players are already in";
+}
+
+function showBanner(text, hint){
+  document.getElementById("bannerText").textContent = text;
+  document.getElementById("bannerHint").textContent = hint;
+  document.getElementById("banner").style.display = "block";
+}
+function hideBanner(){ document.getElementById("banner").style.display = "none"; }
+function cloneState(obj){ return JSON.parse(JSON.stringify(obj)); }
+function getCss(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+function clamp(v, min, max){ return Math.max(min, Math.min(max, v)); }
+function rectsOverlapCircle(r, cx, cy, rad){
+  const nx = Math.max(r.x, Math.min(cx, r.x + r.w));
+  const ny = Math.max(r.y, Math.min(cy, r.y + r.h));
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy < rad * rad;
+}
+</script>
+</body>
+</html>
